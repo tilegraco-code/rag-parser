@@ -8,6 +8,8 @@ from docling.chunking import HybridChunker
 from langchain_openai import OpenAIEmbeddings
 from supabase import create_client, Client
 
+from md_chunker import chunk_markdown
+
 logger = logging.getLogger(__name__)
 
 _supabase: Optional[Client] = None
@@ -60,6 +62,36 @@ def _page_count(doc) -> Optional[int]:
     return None
 
 
+# Markdown y texto plano NO pasan por Docling: su backend de Markdown pierde el texto de las listas
+# con formato y el nombre de las secciones (ver md_chunker.py).
+TEXT_EXTS = {".md", ".markdown", ".txt"}
+
+
+def _read_text(file_path: str) -> str:
+    with open(file_path, "rb") as f:
+        raw = f.read()
+    for enc in ("utf-8-sig", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _chunk_text(chunk) -> str:
+    """Texto del chunk CON sus títulos (chunk.text los deja afuera: "Bota Walker" se perdía).
+    contextualize() en docling-core nuevo, serialize() en el viejo."""
+    for name in ("contextualize", "serialize"):
+        fn = getattr(_chunker, name, None)
+        if fn:
+            try:
+                return fn(chunk=chunk)
+            except Exception:  # noqa: BLE001 — si falla, al menos el texto
+                logger.warning("chunker.%s falló; uso chunk.text", name, exc_info=True)
+                break
+    return chunk.text
+
+
 def ingest_file(
     file_path: str,
     *,
@@ -94,17 +126,21 @@ def ingest_file(
     logger.info(f"Created documents row {document_id} for {filename!r}")
 
     try:
-        # 2. Parsear con Docling
-        logger.info(f"Parsing {file_path}...")
-        result = _converter.convert(file_path)
-        doc = result.document
-        page_count = _page_count(doc)
-
-        # Chunkear
-        chunks = [c for c in _chunker.chunk(doc) if c.text.strip()]
-        logger.info(f"Got {len(chunks)} chunks.")
-
-        texts = [c.text.strip() for c in chunks]
+        # 2. Parsear y chunkear
+        ext = os.path.splitext(filename or file_path)[1].lower()
+        if ext in TEXT_EXTS:
+            logger.info(f"Chunking text/markdown {file_path}...")
+            texts = [t.strip() for t in chunk_markdown(_read_text(file_path)) if t.strip()]
+            page_count = None
+        else:
+            logger.info(f"Parsing {file_path}...")
+            result = _converter.convert(file_path)
+            doc = result.document
+            page_count = _page_count(doc)
+            chunks = [c for c in _chunker.chunk(doc) if c.text.strip()]
+            texts = [_chunk_text(c).strip() for c in chunks]
+            texts = [t for t in texts if t]
+        logger.info(f"Got {len(texts)} chunks.")
 
         # 3. Embeddings en batches
         vectors: list[list[float]] = []
